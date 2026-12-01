@@ -44,6 +44,7 @@ from app import (
     catalog_ingest,
     context_cache,
     data_dumps,
+    deferred,
     embedding_models,
     evals,
     governance,
@@ -769,6 +770,11 @@ async def startup():
     )
     logger.info("Worker thread pool sized to %d thread(s)", WORKER_THREADS)
 
+    # Background writers for the bookkeeping a gateway call produces about
+    # itself (spans, audit entry, cache-hit counters) - see app/deferred.py.
+    deferred.start()
+    spawn(mcp_session_sweep_loop())
+
     logger.info("Loading local embedding model...")
     embeddings = ToolEmbeddings(EMBEDDING_CONFIG["model_name"])
 
@@ -812,6 +818,31 @@ async def startup():
         )
     else:
         logger.info("Operations manager ready (couchbase_connected=%s)", store.connected)
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    """Flush what was deferred and close the pooled downstream sessions.
+    Both are bounded: a stop must not hang on a Couchbase or MCP server
+    that has already gone away."""
+    left = await deferred.drain(timeout=15.0)
+    if left:
+        logger.warning("Shutdown with %d deferred write(s) unflushed", left)
+    try:
+        await asyncio.wait_for(mcp_client.close_sessions(), timeout=10.0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Closing pooled MCP sessions failed: %s", exc)
+
+
+async def mcp_session_sweep_loop():
+    """Close pooled MCP sessions nobody has used for a while, so a server
+    that is no longer called does not hold connections open indefinitely."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            mcp_client.sweep_idle_sessions()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("MCP session sweep failed: %s", exc)
 
 
 STARTUP_CONNECT_ATTEMPTS = int(os.getenv("COUCHBASE_STARTUP_CONNECT_ATTEMPTS", "3"))
@@ -1567,6 +1598,12 @@ def _trace_sampled(trace_id: str) -> bool:
     return bucket / 0xFFFFFFFF < TRACE_SAMPLE_RATE
 
 
+async def _persist_span(span: dict) -> None:
+    await store.write_span(span)
+    existing = await store.get_run(span["trace_id"])
+    await store.upsert_run(tracing.fold_span_into_run(existing or tracing.empty_run(span["trace_id"]), span))
+
+
 async def record_span(
     ctx: dict,
     *,
@@ -1588,11 +1625,14 @@ async def record_span(
     calls when its own observability has a bad day is worse than one with a
     gap in its traces.
 
-    The run summary is a read-modify-write, so two spans of the same run
-    landing in the same instant can lose one increment. That is the right
-    trade here - the alternative is a per-run lock on the hot path, and the
-    summary is a navigational aid whose authoritative source (the spans
-    themselves) is never lossy.
+    The span is built here - its ID and timestamps are fixed before this
+    returns - and stored in the background (see app/deferred.py): three
+    Couchbase operations per span are not something a caller should wait
+    on. Spans of one run are written through the same writer in order, so
+    the run summary's read-modify-write is folded serially rather than
+    racing itself; across replicas two spans of one run can still lose an
+    increment, which is acceptable for a navigational aid whose
+    authoritative source (the spans themselves) is never lossy.
     """
     if not TRACING_ENABLED or not store.connected or store.traces is None:
         return ""
@@ -1614,9 +1654,7 @@ async def record_span(
             attributes=attributes,
             error=error,
         )
-        await store.write_span(span)
-        existing = await store.get_run(ctx["trace_id"])
-        await store.upsert_run(tracing.fold_span_into_run(existing or tracing.empty_run(ctx["trace_id"]), span))
+        await deferred.submit(ctx["trace_id"], lambda: _persist_span(span), "trace span")
         return span["span_id"]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to record span (%s/%s): %s", kind, name, exc)
@@ -3025,7 +3063,7 @@ async def invoke(
                 refusal="guardrail",
             )
 
-    tool = await store.get_tool(req.tool_id)
+    tool = await store.get_tool_cached(req.tool_id)
     if not tool:
         await deny(
             "tool not found in the vetted Couchbase catalog", 404,
@@ -3067,7 +3105,7 @@ async def invoke(
             server_id=tool.get("server_id"),
         )
 
-    server_doc = await store.get_server(tool.get("server_id"))
+    server_doc = await store.get_server_cached(tool.get("server_id"))
     if not server_doc:
         await deny("owning server is not registered", 404, "Owning server is not registered",
                    server_id=tool.get("server_id"))
@@ -3173,10 +3211,20 @@ async def invoke(
                 "Response payload from '%s' flagged: %s", req.tool_id, [s["pattern_id"] for s in hijack["signals"]]
             )
 
-        await store.log_access(
-            action="invoke", role=role, subject_label=subject, query=None, tool_id=req.tool_id,
-            server_id=tool.get("server_id"), decision="ALLOW", reason=reason, latency_ms=latency_ms,
-            hijack_flagged=hijack["flagged"], hijack_severity=hijack["severity"], hijack_signals=hijack["signals"],
+        # Written after the response rather than before it (app/deferred.py)
+        # and stamped with the time of the call. Refusals and downstream
+        # failures are still logged inline: they are not the hot path, and
+        # they are the entries an incident review needs to be there.
+        invoked_at = time.time()
+        await deferred.submit(
+            ctx["trace_id"],
+            lambda: store.log_access(
+                action="invoke", role=role, subject_label=subject, query=None, tool_id=req.tool_id,
+                server_id=tool.get("server_id"), decision="ALLOW", reason=reason, latency_ms=latency_ms,
+                hijack_flagged=hijack["flagged"], hijack_severity=hijack["severity"],
+                hijack_signals=hijack["signals"], at=invoked_at,
+            ),
+            "audit entry",
         )
         # The result is its own span, parented to the call. Keeping them
         # separate is what makes a poisoned *response* attributable
@@ -3866,13 +3914,20 @@ async def llm_complete(
             # CouchbaseStore.increment_lifetime_stats for why the dashboard's
             # headline savings figures, and the per-model Cost saved/Cost
             # spent columns, need a separate, non-plateauing source.
-            await store.increment_lifetime_stats(
-                tokens_saved_delta=int(hit.get("total_tokens", 0) or 0),
-                cost_saved_delta=llm_cache.entry_cost_usd(hit),
-                provider=provider,
-                model=model,
+            # Neither this nor the event below is something the caller of a
+            # cache hit should wait for (app/deferred.py). Every lifetime
+            # update shares one key, so they are applied one at a time and
+            # the document's CAS loop no longer contends with itself.
+            hit_tokens = int(hit.get("total_tokens", 0) or 0)
+            hit_cost = llm_cache.entry_cost_usd(hit)
+            await deferred.submit(
+                "llm-lifetime-stats",
+                lambda: store.increment_lifetime_stats(
+                    tokens_saved_delta=hit_tokens, cost_saved_delta=hit_cost, provider=provider, model=model,
+                ),
+                "lifetime stats",
             )
-            await store.log_llm_event({
+            hit_event = {
                 "doc_type": "llm_cache_event",
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "outcome": outcome,
@@ -3895,7 +3950,8 @@ async def llm_complete(
                 "latency_ms": latency_ms,
                 "latency_saved_ms": saved_ms,
                 "reason": f"served from cache ({outcome.replace('hit_', '')} match)",
-            })
+            }
+            await deferred.submit(ctx["trace_id"], lambda: store.log_llm_event(hit_event), "llm cache event")
             await record_span(
                 ctx, kind="llm", name=f"{provider}:{model}", started=start, role=role, subject=subject,
                 attributes={

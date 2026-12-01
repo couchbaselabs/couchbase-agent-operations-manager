@@ -143,6 +143,39 @@ INSIGHTS_LOOKBACK_ENTRIES = int(os.getenv("INSIGHTS_LOOKBACK_ENTRIES", "250"))
 # fast, visible backpressure instead.
 WORKER_THREADS = int(os.getenv("WORKER_THREADS", "32"))
 
+# ---------------------------------------------------------------------------
+# Gateway hot path (see app/mcp_client.py, app/deferred.py)
+# ---------------------------------------------------------------------------
+# Initialized MCP sessions kept open per downstream server and reused across
+# tool calls, instead of connect + initialize + terminate around every call.
+# This is the ceiling per server; a call that finds them all busy runs on a
+# one-shot session rather than waiting. 0 turns pooling off.
+MCP_SESSION_POOL_SIZE = int(os.getenv("MCP_SESSION_POOL_SIZE", "16"))
+# A pooled session unused for this long is closed rather than reused.
+MCP_SESSION_IDLE_SECONDS = int(os.getenv("MCP_SESSION_IDLE_SECONDS", "120"))
+
+# Trace spans, run summaries, the audit entry of an allowed tool call and
+# the bookkeeping of an LLM cache hit are written after the response has
+# been sent rather than before it. They are still written in order per run,
+# and flushed at shutdown; what changes is that a caller no longer waits on
+# them. Set to false to write them inline as before - the choice for a
+# deployment that requires the audit entry to be durable before the caller
+# sees the result.
+DEFERRED_WRITES_ENABLED = os.getenv("DEFERRED_WRITES_ENABLED", "true").lower() != "false"
+# Concurrent background writers. Writes that share a key (one run's spans,
+# the lifetime-stats document) always go through the same writer, in order.
+DEFERRED_WRITE_WORKERS = max(1, int(os.getenv("DEFERRED_WRITE_WORKERS", "16")))
+# Writes waiting per writer before new ones are written inline instead -
+# backpressure rather than an unbounded queue or a dropped audit entry.
+DEFERRED_WRITE_QUEUE_SIZE = max(1, int(os.getenv("DEFERRED_WRITE_QUEUE_SIZE", "2000")))
+
+# How long the invoke path may reuse a tool or server document it has
+# already read, instead of two KV gets per call. Any change made through
+# this process (approve, quarantine, role edit, re-ingest, delete) clears
+# the cache immediately; the TTL only bounds how long a change made by
+# another replica takes to be seen. 0 turns the cache off.
+CATALOG_CACHE_SECONDS = max(0.0, float(os.getenv("CATALOG_CACHE_SECONDS", "5")))
+
 # Ceiling on a single N1QL/Search request, and the one setting that actually
 # bounds how long a worker thread can be held.
 #

@@ -49,6 +49,7 @@ from couchbase.vector_search import VectorQuery as CBVectorQuery, VectorSearch a
 
 from config import (
     AUDIT_LOG_RETENTION_HOURS,
+    CATALOG_CACHE_SECONDS,
     CONTEXT_CACHE_LOG_RETENTION_HOURS,
     COUCHBASE_CONFIG,
     EMBEDDING_CONFIG,
@@ -175,6 +176,9 @@ class CouchbaseStore:
         self.scope = None
         self.servers = None
         self.tools = None
+        # Short-lived copies of tool and server documents for the invoke
+        # path only - see get_tool_cached().
+        self._catalog_cache: dict[tuple[str, str], tuple[float, dict]] = {}
         self.identities = None
         self.access_log = None
         self.llm_cache = None
@@ -672,8 +676,69 @@ class CouchbaseStore:
 
     # -- Server registry ------------------------------------------------------
 
+    # -- Invoke-path catalog cache ---------------------------------------------
+    # Every tool call needs the tool's document and its server's, and both
+    # change only when an operator or an ingest changes them. Reading each
+    # from Couchbase on every call is two round trips to learn, almost
+    # always, what the previous call already learned.
+    #
+    # Deliberately narrow. Only /v1/tools/invoke reads through here: every
+    # admin path that reads a document in order to modify it keeps using
+    # get_tool()/get_server(), so a cached copy can never be written back.
+    # And every write to either collection made by this process clears the
+    # cache before it returns, so approving, quarantining or re-scoping a
+    # tool takes effect on the very next call. The TTL exists for the one
+    # case that cannot be seen from here - another replica made the change -
+    # and bounds it to CATALOG_CACHE_SECONDS.
+
+    def _catalog_cached(self, kind: str, doc_id: str) -> dict | None:
+        if CATALOG_CACHE_SECONDS <= 0:
+            return None
+        entry = self._catalog_cache.get((kind, doc_id))
+        if entry and time.monotonic() - entry[0] < CATALOG_CACHE_SECONDS:
+            return entry[1]
+        return None
+
+    def _catalog_remember(self, kind: str, doc_id: str, doc: dict | None, epoch: int) -> None:
+        # A read that was in flight while a write invalidated the cache may
+        # be holding the old document; it must not put it back.
+        if CATALOG_CACHE_SECONDS <= 0 or doc is None or epoch != self._catalog_epoch:
+            return
+        if len(self._catalog_cache) >= 5000:
+            self._catalog_cache.clear()
+        self._catalog_cache[(kind, doc_id)] = (time.monotonic(), doc)
+
+    _catalog_epoch = 0
+
+    def invalidate_catalog_cache(self) -> None:
+        self._catalog_epoch += 1
+        self._catalog_cache.clear()
+
+    async def get_tool_cached(self, tool_id: str) -> dict | None:
+        """get_tool() for the invoke path. The returned document is shared -
+        treat it as read-only."""
+        doc = self._catalog_cached("tool", tool_id)
+        if doc is None:
+            epoch = self._catalog_epoch
+            doc = await self.get_tool(tool_id)
+            self._catalog_remember("tool", tool_id, doc, epoch)
+        return doc
+
+    async def get_server_cached(self, server_id: str) -> dict | None:
+        """get_server() for the invoke path. The returned document is shared
+        - treat it as read-only."""
+        doc = self._catalog_cached("server", server_id)
+        if doc is None:
+            epoch = self._catalog_epoch
+            doc = await self.get_server(server_id)
+            self._catalog_remember("server", server_id, doc, epoch)
+        return doc
+
     async def upsert_server(self, doc_id: str, doc: dict):
-        await asyncio.to_thread(self.servers.upsert, doc_id, doc)
+        try:
+            await asyncio.to_thread(self.servers.upsert, doc_id, doc)
+        finally:
+            self.invalidate_catalog_cache()
 
     async def get_server(self, server_id: str) -> dict | None:
         def _get():
@@ -692,7 +757,10 @@ class CouchbaseStore:
             except DocumentNotFoundException:
                 return False
 
-        return await asyncio.to_thread(_delete)
+        try:
+            return await asyncio.to_thread(_delete)
+        finally:
+            self.invalidate_catalog_cache()
 
     async def list_servers(self) -> list[dict]:
         bucket, scope = COUCHBASE_CONFIG["bucket"], COUCHBASE_CONFIG["scope"]
@@ -711,7 +779,10 @@ class CouchbaseStore:
     # -- Tool registry ----------------------------------------------------------
 
     async def upsert_tool(self, doc_id: str, doc: dict):
-        await asyncio.to_thread(self.tools.upsert, doc_id, doc)
+        try:
+            await asyncio.to_thread(self.tools.upsert, doc_id, doc)
+        finally:
+            self.invalidate_catalog_cache()
 
     async def count_tools(self) -> int:
         return await self._count(COUCHBASE_CONFIG["tools_collection"])
@@ -766,6 +837,8 @@ class CouchbaseStore:
         except Exception as exc:  # noqa: BLE001
             logger.warning("delete_tools_by_server(%s) failed: %s", server_id, exc)
             return 0
+        finally:
+            self.invalidate_catalog_cache()
 
     async def _count(self, collection_name: str) -> int:
         if not self.connected:
@@ -1014,10 +1087,15 @@ class CouchbaseStore:
         hijack_flagged: bool = False,
         hijack_severity: str | None = None,
         hijack_signals: list | None = None,
+        at: float | None = None,
     ):
-        doc_id = f"log::{int(time.time() * 1000)}::{uuid.uuid4().hex[:8]}"
+        # `at` is when the event happened, for an entry written after the
+        # fact (see app/deferred.py) - the audit log orders by this, and it
+        # must say when the call was made, not when the write got its turn.
+        at = at or time.time()
+        doc_id = f"log::{int(at * 1000)}::{uuid.uuid4().hex[:8]}"
         doc = {
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)),
             "action": action,
             "role": role,
             "subject": subject_label,
